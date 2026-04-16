@@ -937,7 +937,9 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             params.expert_cache_slots,
             (size_t)params.expert_cache_mb,
             params.expert_cache_layers,
-            params.expert_cache_min_sightings);
+            params.expert_cache_min_sightings,
+            params.expert_cache_pinned_slots,
+            params.expert_cache_seed_file.empty() ? nullptr : params.expert_cache_seed_file.c_str());
     }
 
     return true;
@@ -2415,6 +2417,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.expert_cache_min_sightings = value;
         }
     ).set_env("LLAMA_ARG_EXPERT_CACHE_MIN_SIGHTINGS"));
+    add_opt(common_arg(
+        {"--expert-cache-pinned-slots"}, "N",
+        "reserve the first N of --expert-cache-slots for seeded hot experts that "
+        "never get evicted (default: 0 = no pinning). Requires --expert-cache-seed-file "
+        "to supply the seed data; pinning falls back to 0 with a warning if not provided.",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 64) {
+                throw std::invalid_argument("--expert-cache-pinned-slots must be in [0, 64]");
+            }
+            params.expert_cache_pinned_slots = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE_PINNED_SLOTS"));
+    add_opt(common_arg(
+        {"--expert-cache-seed-file"}, "PATH",
+        "path to a binary .moes seed file that names the hot expert IDs per layer. "
+        "Required for --expert-cache-pinned-slots > 0 to take effect. Produced by "
+        "the analyze_profile.py converter from a llama-moe-profile HTML trace.",
+        [](common_params & params, const std::string & value) {
+            params.expert_cache_seed_file = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE_SEED_FILE"));
     GGML_ASSERT(params.n_gpu_layers < 0); // string_format would need to be extended for a default >= 0
     add_opt(common_arg(
         {"-ngl", "--gpu-layers", "--n-gpu-layers"}, "N",
