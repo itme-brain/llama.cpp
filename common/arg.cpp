@@ -2433,7 +2433,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--expert-cache-seed-file"}, "PATH",
         "path to a binary .moes seed file that names the hot expert IDs per layer. "
-        "Required for --expert-cache-pinned-slots > 0 to take effect. Produced by "
+        "Required for --expert-cache-seed-slots > 0 to take effect. Produced by "
         "the analyze_profile.py converter from a llama-moe-profile HTML trace.",
         [](common_params & params, const std::string & value) {
             params.expert_cache_seed_file = value;
