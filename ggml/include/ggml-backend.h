@@ -376,6 +376,20 @@ extern "C" {
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
 
+    // MoE expert cache configuration (moe-profile fork). Call once during frontend
+    // setup (after argument parsing, before first inference). The env vars
+    // GGML_EXPERT_CACHE, GGML_EXPERT_CACHE_SLOTS, GGML_EXPERT_CACHE_MB, and
+    // GGML_EXPERT_CACHE_LAYERS remain supported as a fallback when this API is
+    // not called. Values of 0 for numeric fields mean "fall back to env var or
+    // library default"; pass enabled=false to explicitly disable regardless of
+    // environment.
+    GGML_API void ggml_backend_expert_cache_configure(
+        bool   enabled,
+        int    slots,        // 0 = env/default (8)
+        size_t budget_mb,    // 0 = no cap
+        int    layers        // 0 = env/default (CACHE_MAX_LAYERS)
+    );
+
 #ifdef  __cplusplus
 }
 #endif
