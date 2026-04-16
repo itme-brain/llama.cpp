@@ -1024,10 +1024,24 @@ static void * expert_cache_base = nullptr;
 static size_t expert_cache_slot_sizes[2] = {}; // [0]=gate_up padded, [1]=down padded
 static size_t expert_cache_layer_stride = 0;
 
-// per-layer, per-tensor-type cache metadata: which expert ID is in each of the 8 slots
-static constexpr int CACHE_SLOTS = 8;
-static constexpr int CACHE_MAX_LAYERS = 64;
-static int expert_cache_ids[CACHE_MAX_LAYERS][2][CACHE_SLOTS]; // [layer][type][slot] = expert_id, -1 = empty
+// per-layer, per-tensor-type cache metadata: which expert ID is in each slot.
+// CACHE_SLOTS_MAX is a compile-time ceiling used for array sizing; the runtime
+// value `cache_slots` may be smaller (set via GGML_EXPERT_CACHE_SLOTS, and
+// further clamped by GGML_EXPERT_CACHE_MB budget once slot sizes are known).
+static constexpr int CACHE_SLOTS_MAX = 64;
+static constexpr int CACHE_MAX_LAYERS = 96;   // covers Qwen3.5 (60), DeepSeek-V3 (61), headroom for larger MoEs
+static int cache_slots = []() {
+    const char * v = getenv("GGML_EXPERT_CACHE_SLOTS");
+    int n = v ? atoi(v) : 8;
+    if (n < 1) n = 1;
+    if (n > CACHE_SLOTS_MAX) n = CACHE_SLOTS_MAX;
+    return n;
+}();
+static size_t cache_budget_mb = []() {
+    const char * v = getenv("GGML_EXPERT_CACHE_MB");
+    return v ? (size_t)atoll(v) : (size_t)0;  // 0 = no cap
+}();
+static int expert_cache_ids[CACHE_MAX_LAYERS][2][CACHE_SLOTS_MAX]; // [layer][type][slot] = expert_id, -1 = empty
 static bool expert_cache_inited = false;
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
@@ -1657,7 +1671,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             n_layers = std::max(max_layer + 1, 30); // at least 30
                             n_layers = std::min(n_layers, CACHE_MAX_LAYERS);
 
-                            expert_cache_layer_stride = CACHE_SLOTS * expert_cache_slot_sizes[0] + CACHE_SLOTS * expert_cache_slot_sizes[1];
+                            // Clamp cache_slots downward if GGML_EXPERT_CACHE_MB budget is set.
+                            if (cache_budget_mb > 0) {
+                                size_t per_slot_per_layer = expert_cache_slot_sizes[0] + expert_cache_slot_sizes[1];
+                                if (per_slot_per_layer > 0) {
+                                    size_t budget_bytes = cache_budget_mb * 1024ull * 1024ull;
+                                    int budget_slots = (int)(budget_bytes / ((size_t)n_layers * per_slot_per_layer));
+                                    if (budget_slots < 1) budget_slots = 1;
+                                    if (budget_slots < cache_slots) cache_slots = budget_slots;
+                                }
+                            }
+
+                            expert_cache_layer_stride = (size_t)cache_slots * expert_cache_slot_sizes[0] + (size_t)cache_slots * expert_cache_slot_sizes[1];
                             size_t total_size = n_layers * expert_cache_layer_stride;
                             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(split_backend);
                             expert_cache_buffer = ggml_backend_buft_alloc_buffer(buft, total_size);
@@ -1665,8 +1690,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                                 expert_cache_base = ggml_backend_buffer_get_base(expert_cache_buffer);
                                 memset(expert_cache_ids, -1, sizeof(expert_cache_ids));
                                 expert_cache_inited = true;
-                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer)\n",
-                                    (double)total_size / (1024*1024), CACHE_SLOTS);
+                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer, %d layers)\n",
+                                    (double)total_size / (1024*1024), cache_slots, n_layers);
                             }
                         }
                     }
@@ -1759,15 +1784,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         bool is_down = (strstr(input->name, "down") != nullptr);
                         int type_idx = is_down ? 1 : 0;
                         size_t slot_size = expert_cache_slot_sizes[type_idx];
-                        size_t type_offset = is_down ? CACHE_SLOTS * expert_cache_slot_sizes[0] : 0;
+                        size_t type_offset = is_down ? (size_t)cache_slots * expert_cache_slot_sizes[0] : 0;
 
                         if (layer_idx < 0 || layer_idx >= CACHE_MAX_LAYERS) {
                             copy_bitset_experts(used_ids.data());
                         } else {
                             // pass 1: classify experts as hot (cached) or cold, build cold bitset
                             std::vector<ggml_bitset_t> cold_ids(ggml_bitset_size(n_expert), 0);
-                            int hot_expert_list[CACHE_SLOTS]; // expert_ids that are cache hits
-                            int hot_slot_list[CACHE_SLOTS];   // their cache slot indices
+                            int hot_expert_list[CACHE_SLOTS_MAX]; // expert_ids that are cache hits
+                            int hot_slot_list[CACHE_SLOTS_MAX];   // their cache slot indices
                             int n_hot = 0;
                             int cold_expert_list[256]; // expert_ids that are misses (max practical)
                             int n_cold = 0;
@@ -1775,7 +1800,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             for (int id = 0; id < n_expert; ++id) {
                                 if (!ggml_bitset_get(used_ids.data(), id)) continue;
                                 int slot = -1;
-                                for (int s = 0; s < CACHE_SLOTS; s++) {
+                                for (int s = 0; s < cache_slots; s++) {
                                     if (expert_cache_ids[layer_idx][type_idx][s] == id) { slot = s; break; }
                                 }
                                 if (slot >= 0) {
@@ -1832,8 +1857,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             for (int i = 0; i < n_cold; i++) {
                                 int id = cold_expert_list[i];
                                 int evict_slot = -1;
-                                for (int s = 0; s < CACHE_SLOTS; s++) {
-                                    int candidate = (next_evict + s) % CACHE_SLOTS;
+                                for (int s = 0; s < cache_slots; s++) {
+                                    int candidate = (next_evict + s) % cache_slots;
                                     if (expert_cache_ids[layer_idx][type_idx][candidate] == -1) { evict_slot = candidate; break; }
                                     bool is_hit = false;
                                     for (int h = 0; h < n_hot; h++) {
@@ -1841,8 +1866,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                                     }
                                     if (!is_hit) { evict_slot = candidate; break; }
                                 }
-                                if (evict_slot < 0) evict_slot = next_evict % CACHE_SLOTS;
-                                next_evict = (evict_slot + 1) % CACHE_SLOTS;
+                                if (evict_slot < 0) evict_slot = next_evict % cache_slots;
+                                next_evict = (evict_slot + 1) % cache_slots;
 
                                 size_t src_off = input_cpy_base_off + id * expert_size;
                                 size_t cache_off = layer_idx * expert_cache_layer_stride + type_offset + evict_slot * slot_size;
