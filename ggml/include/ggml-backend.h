@@ -428,16 +428,23 @@ extern "C" {
 
     // MoE expert cache configuration (moe-profile fork). Call once during frontend
     // setup (after argument parsing, before first inference). The env vars
-    // GGML_EXPERT_CACHE, GGML_EXPERT_CACHE_SLOTS, GGML_EXPERT_CACHE_MB, and
-    // GGML_EXPERT_CACHE_LAYERS remain supported as a fallback when this API is
-    // not called. Values of 0 for numeric fields mean "fall back to env var or
-    // library default"; pass enabled=false to explicitly disable regardless of
-    // environment.
+    // GGML_EXPERT_CACHE, GGML_EXPERT_CACHE_SLOTS, GGML_EXPERT_CACHE_MB,
+    // GGML_EXPERT_CACHE_LAYERS, and GGML_EXPERT_CACHE_MIN_SIGHTINGS remain
+    // supported as a fallback when this API is not called. Values of 0 for
+    // numeric fields mean "fall back to env var or library default"; pass
+    // enabled=false to explicitly disable regardless of environment.
+    //
+    // min_sightings controls cache-update hysteresis: an expert is only
+    // promoted into the cache after it has been seen as a cold miss this
+    // many times. Default 2 skips the GPU->GPU cache-update copy for experts
+    // that fire only once, cutting overhead when hit rates are low. Set to 1
+    // to disable hysteresis (every cold miss goes straight to the cache).
     GGML_API void ggml_backend_expert_cache_configure(
         bool   enabled,
-        int    slots,        // 0 = env/default (8)
-        size_t budget_mb,    // 0 = no cap
-        int    layers        // 0 = env/default (CACHE_MAX_LAYERS)
+        int    slots,          // 0 = env/default (8)
+        size_t budget_mb,      // 0 = no cap
+        int    layers,         // 0 = env/default (CACHE_MAX_LAYERS)
+        int    min_sightings   // 0 = env/default (2)
     );
 
 #ifdef  __cplusplus

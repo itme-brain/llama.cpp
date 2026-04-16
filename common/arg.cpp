@@ -936,7 +936,8 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             true,
             params.expert_cache_slots,
             (size_t)params.expert_cache_mb,
-            params.expert_cache_layers);
+            params.expert_cache_layers,
+            params.expert_cache_min_sightings);
     }
 
     return true;
@@ -2401,6 +2402,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.expert_cache_layers = value;
         }
     ).set_env("LLAMA_ARG_EXPERT_CACHE_LAYERS"));
+    add_opt(common_arg(
+        {"--expert-cache-min-sightings"}, "N",
+        "hysteresis threshold for cache promotion (default: 2). An expert is only "
+        "admitted to the cache after this many consecutive cold misses, which skips "
+        "the GPU->GPU cache-update copy for single-use experts. Set to 1 to disable "
+        "hysteresis (every cold miss goes straight into the cache, original behaviour).",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 255) {
+                throw std::invalid_argument("--expert-cache-min-sightings must be in [1, 255]");
+            }
+            params.expert_cache_min_sightings = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE_MIN_SIGHTINGS"));
     GGML_ASSERT(params.n_gpu_layers < 0); // string_format would need to be extended for a default >= 0
     add_opt(common_arg(
         {"-ngl", "--gpu-layers", "--n-gpu-layers"}, "N",
