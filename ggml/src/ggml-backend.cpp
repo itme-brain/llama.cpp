@@ -1565,42 +1565,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
-// Hot experts per layer for pre-seeding the expert cache (from SWE profiling data on Gemma 4 26B-A4B)
-static constexpr int N_HOT_LAYERS = 30;
-static constexpr int N_HOT_PER_LAYER = 8;
-static constexpr int HOT_EXPERTS[N_HOT_LAYERS][N_HOT_PER_LAYER] = {
-    { 17, 124,  39,  14, 102,  53,  99,   1}, // layer  0
-    { 61,  33,   6,  18,  51,  48,  86,  70}, // layer  1
-    {  6, 111, 121,  14, 117, 125,  21,  32}, // layer  2
-    {120,   0,  64,  28,  32,  13,  78,  97}, // layer  3
-    { 23,  55, 119,  74,  27,   1, 108,  22}, // layer  4
-    { 88,  23, 127,  75,  64,   2,  67, 101}, // layer  5
-    { 73,  98,  91,  40, 113,  71,  41,  46}, // layer  6
-    {123,  48,  87,  85, 116,  63,  24,   4}, // layer  7
-    { 92,  22, 118,  89,  13,  30, 117, 125}, // layer  8
-    { 97,  65,  79, 114,  51,   9,  22,  48}, // layer  9
-    { 13,  33,  94, 115,  43,   7, 125,  11}, // layer 10
-    { 74, 120,  54, 105,  48,   3,  64,  28}, // layer 11
-    {109,  22,  40,  31, 107, 119,  23, 105}, // layer 12
-    { 60,  89,  39,  42,  86,  81, 115,  70}, // layer 13
-    { 75, 123, 120,  98, 100,  57, 103,  63}, // layer 14
-    {  8,  50,  55,  89,  96,  37,  76, 112}, // layer 15
-    { 83,  74,  27, 112,  34, 127, 117,  81}, // layer 16
-    { 49,  31,  75,  74,   1, 104, 110,  90}, // layer 17
-    {  5,  76,  99,  92, 127, 123,  95,   7}, // layer 18
-    { 97,  63,  54,  45,  43,  11,  40,  64}, // layer 19
-    { 57,  40,  35,  99,  88,  63,  10,  46}, // layer 20
-    { 74,  48,  27, 127,  87,  37,  77,  13}, // layer 21
-    { 65,  13, 103,  85, 125,  90,  35, 106}, // layer 22
-    { 46,  58, 108,  87,  77,  52,  42,  30}, // layer 23
-    { 61, 109,  66,   5,  39,  80,  96,  36}, // layer 24
-    { 33,  38, 125,  83,  77,  48,  56, 126}, // layer 25
-    { 48,   0,  42,  55,  44,  89,  54, 106}, // layer 26
-    { 70,  37,  53,   0,  38,  91,   5,   2}, // layer 27
-    {124, 118, 112,  36,  61,  93,  35,  83}, // layer 28
-    { 29,  91, 110,  30, 114,   0,   1, 121}, // layer 29
-};
-
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
