@@ -1026,6 +1026,7 @@ static int    expert_cache_enabled_cfg   = -1;
 static int    cache_slots_cfg            = -1;
 static int    cache_layers_cfg           = -1;
 static size_t cache_budget_mb_cfg        = (size_t)-1;
+static int    cache_min_sightings_cfg    = -1;
 static bool   expert_cache_cfg_resolved  = false;
 
 // Resolved runtime values (populated by resolve_expert_cache_cfg at first cache op).
@@ -1033,6 +1034,11 @@ static bool   expert_cache_enabled      = false;
 static int    cache_slots               = 8;
 static int    cache_layers_requested    = CACHE_MAX_LAYERS;
 static size_t cache_budget_mb           = 0;
+// Hysteresis: how many cold misses must accumulate for an expert before it's
+// promoted into the cache. Default 2 skips the GPU->GPU cache-update copy for
+// single-use experts that would otherwise pollute the cache and cost bandwidth.
+// Set to 1 via --expert-cache-min-sightings=1 to disable.
+static int    cache_min_sightings       = 2;
 
 // dedicated GPU buffer for cached expert slices
 static ggml_backend_buffer_t expert_cache_buffer = nullptr;
@@ -1042,15 +1048,23 @@ static size_t expert_cache_layer_stride = 0;
 static int    expert_cache_ids[CACHE_MAX_LAYERS][3][CACHE_SLOTS_MAX]; // [layer][type][slot] = expert_id, -1 = empty
 static bool   expert_cache_inited       = false;
 
+// Hysteresis counter: how many consecutive cold misses have we seen for
+// (layer, type, expert) since it was last promoted or evicted. Reset to 0 on
+// promotion. Expert IDs beyond CACHE_MAX_EXPERTS are not tracked (they bypass
+// hysteresis and are always promoted, mirroring min_sightings=1 behaviour).
+static constexpr int CACHE_MAX_EXPERTS = 1024;  // covers Qwen3.5 (512), DeepSeek-V3 (257), room for growth
+static uint8_t expert_miss_count[CACHE_MAX_LAYERS][3][CACHE_MAX_EXPERTS];
+
 // Public configuration API. Call once during frontend setup (after arg parsing,
 // before first inference). Values of 0 for numeric fields mean "fall back to env
 // var or library default". enabled=false explicitly disables the cache regardless
 // of any env var.
-extern "C" void ggml_backend_expert_cache_configure(bool enabled, int slots, size_t budget_mb, int layers) {
+extern "C" void ggml_backend_expert_cache_configure(bool enabled, int slots, size_t budget_mb, int layers, int min_sightings) {
     expert_cache_enabled_cfg  = enabled ? 1 : 0;
     cache_slots_cfg           = slots;
     cache_budget_mb_cfg       = budget_mb;
     cache_layers_cfg          = layers;
+    cache_min_sightings_cfg   = min_sightings;
     expert_cache_cfg_resolved = false;
 }
 
@@ -1096,6 +1110,18 @@ static void resolve_expert_cache_cfg() {
     if (layers < 1) layers = 1;
     if (layers > CACHE_MAX_LAYERS) layers = CACHE_MAX_LAYERS;
     cache_layers_requested = layers;
+
+    // min_sightings: API value >0 wins; else env; else default 2
+    int min_s = 2;
+    if (cache_min_sightings_cfg > 0) {
+        min_s = cache_min_sightings_cfg;
+    } else if (const char * v = getenv("GGML_EXPERT_CACHE_MIN_SIGHTINGS")) {
+        int n = atoi(v);
+        if (n > 0) min_s = n;
+    }
+    if (min_s < 1) min_s = 1;
+    if (min_s > 255) min_s = 255;  // uint8_t counter ceiling
+    cache_min_sightings = min_s;
 
     expert_cache_cfg_resolved = true;
 }
@@ -1707,12 +1733,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             if (expert_cache_buffer) {
                                 expert_cache_base = ggml_backend_buffer_get_base(expert_cache_buffer);
                                 memset(expert_cache_ids, -1, sizeof(expert_cache_ids));
+                                memset(expert_miss_count, 0, sizeof(expert_miss_count));
                                 expert_cache_inited = true;
-                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer, %d layers, gate/up/down = %.1f/%.1f/%.1f MB per slot)\n",
+                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer, %d layers, gate/up/down = %.1f/%.1f/%.1f MB per slot, min_sightings=%d)\n",
                                     (double)total_size / (1024*1024), cache_slots, n_layers,
                                     (double)expert_cache_slot_sizes[0] / (1024*1024),
                                     (double)expert_cache_slot_sizes[1] / (1024*1024),
-                                    (double)expert_cache_slot_sizes[2] / (1024*1024));
+                                    (double)expert_cache_slot_sizes[2] / (1024*1024),
+                                    cache_min_sightings);
                             }
                         }
                     }
@@ -1880,9 +1908,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                             // cache updates: input_cpy → GPU cache (for cold experts)
                             // safe because set_tensor_async is sync for non-pinned data — data is in input_cpy
+                            // Hysteresis: an expert is only promoted to the cache after it's been
+                            // seen as a cold miss cache_min_sightings times. This skips the GPU→GPU
+                            // cache-update copy for single-use experts that would otherwise pollute
+                            // the cache and consume VRAM bandwidth with no hit-rate payoff.
                             int next_evict = 0;
                             for (int i = 0; i < n_cold; i++) {
                                 int id = cold_expert_list[i];
+
+                                // Hysteresis gate. Experts beyond CACHE_MAX_EXPERTS bypass tracking
+                                // (they're always promoted, matching min_sightings=1 behaviour).
+                                if (cache_min_sightings > 1 && id >= 0 && id < CACHE_MAX_EXPERTS) {
+                                    uint8_t & seen = expert_miss_count[layer_idx][type_idx][id];
+                                    if (seen < 255) seen++;
+                                    if (seen < cache_min_sightings) continue;  // skip promotion this round
+                                }
+
                                 int evict_slot = -1;
                                 for (int s = 0; s < cache_slots; s++) {
                                     int candidate = (next_evict + s) % cache_slots;
@@ -1896,11 +1937,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                                 if (evict_slot < 0) evict_slot = next_evict % cache_slots;
                                 next_evict = (evict_slot + 1) % cache_slots;
 
+                                // On eviction, reset the miss counter for the evicted expert so it
+                                // needs min_sightings misses again before being re-cached.
+                                int evicted_id = expert_cache_ids[layer_idx][type_idx][evict_slot];
+                                if (evicted_id >= 0 && evicted_id < CACHE_MAX_EXPERTS) {
+                                    expert_miss_count[layer_idx][type_idx][evicted_id] = 0;
+                                }
+
                                 size_t src_off = input_cpy_base_off + id * expert_size;
                                 size_t cache_off = layer_idx * expert_cache_layer_stride + type_offset + evict_slot * slot_size;
                                 size_t copy_size = std::min(slot_size, (size_t)(ggml_nbytes(input) - id * expert_size));
                                 gpu_copy_slice(input_cpy->buffer, src_off, expert_cache_buffer, cache_off, copy_size);
                                 expert_cache_ids[layer_idx][type_idx][evict_slot] = id;
+
+                                // Promoted — clear miss counter for this expert.
+                                if (id >= 0 && id < CACHE_MAX_EXPERTS) {
+                                    expert_miss_count[layer_idx][type_idx][id] = 0;
+                                }
                             }
                         }
 
