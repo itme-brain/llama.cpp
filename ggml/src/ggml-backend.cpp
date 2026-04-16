@@ -1027,7 +1027,7 @@ static int    cache_slots_cfg            = -1;
 static int    cache_layers_cfg           = -1;
 static size_t cache_budget_mb_cfg        = (size_t)-1;
 static int    cache_min_sightings_cfg    = -1;
-static int    cache_pinned_slots_cfg     = -1;
+static int    cache_seed_slots_cfg     = -1;
 static const char * cache_seed_file_cfg  = nullptr;
 static bool   expert_cache_cfg_resolved  = false;
 
@@ -1041,10 +1041,14 @@ static size_t cache_budget_mb           = 0;
 // single-use experts that would otherwise pollute the cache and cost bandwidth.
 // Set to 1 via --expert-cache-min-sightings=1 to disable.
 static int    cache_min_sightings       = 2;
-// Pinning: first N slots per (layer, type) are reserved for seeded hot experts
-// (from --expert-cache-seed-file). Pinned slots never get evicted. Remaining
-// slots [pinned_slots .. cache_slots) operate dynamically as before.
-static int    cache_pinned_slots        = 0;
+// Seeding (bootstrap): if a seed file is loaded, the first N slots per
+// (layer, type) receive preferential placement for the seed's top-N hot
+// experts when they first arrive. All slots — including seed-hinted ones —
+// remain subject to normal dynamic eviction. If a seeded expert stops
+// firing, its slot rotates out naturally; the hints only guide initial
+// placement so the cache warms toward the profile's hot set without
+// locking against out-of-domain workloads.
+static int    cache_seed_slots          = 0;
 static bool   cache_seeds_loaded        = false;
 
 // dedicated GPU buffer for cached expert slices
@@ -1064,7 +1068,7 @@ static uint8_t expert_miss_count[CACHE_MAX_LAYERS][3][CACHE_MAX_EXPERTS];
 
 // Pinning state (populated by load_seed_file if --expert-cache-seed-file is set).
 // seed_expert_ids[L][s] = expert id that slot s in layer L is reserved for (-1 = unreserved).
-// seed_expert_rank[L][E] = slot index where expert E should live in layer L (-1 = not pinned).
+// seed_expert_rank[L][E] = preferred slot index for expert E in layer L (-1 = not seeded).
 static int    seed_expert_ids[CACHE_MAX_LAYERS][CACHE_SLOTS_MAX];
 static int    seed_expert_rank[CACHE_MAX_LAYERS][CACHE_MAX_EXPERTS];
 
@@ -1074,13 +1078,13 @@ static int    seed_expert_rank[CACHE_MAX_LAYERS][CACHE_MAX_EXPERTS];
 // of any env var.
 extern "C" void ggml_backend_expert_cache_configure(
     bool enabled, int slots, size_t budget_mb, int layers,
-    int min_sightings, int pinned_slots, const char * seed_file_path) {
+    int min_sightings, int seed_slots, const char * seed_file_path) {
     expert_cache_enabled_cfg  = enabled ? 1 : 0;
     cache_slots_cfg           = slots;
     cache_budget_mb_cfg       = budget_mb;
     cache_layers_cfg          = layers;
     cache_min_sightings_cfg   = min_sightings;
-    cache_pinned_slots_cfg    = pinned_slots;
+    cache_seed_slots_cfg      = seed_slots;
     cache_seed_file_cfg       = seed_file_path;  // caller must keep the string alive
     expert_cache_cfg_resolved = false;
     cache_seeds_loaded        = false;  // force re-read on re-configure
@@ -1207,18 +1211,18 @@ static void resolve_expert_cache_cfg() {
     if (min_s > 255) min_s = 255;  // uint8_t counter ceiling
     cache_min_sightings = min_s;
 
-    // pinned_slots: API value >=0 wins; else env; else default 0 (no pinning).
-    // Clamped below to cache_slots in the lazy-init block (so pinned<=cache_slots).
-    int pinned = 0;
-    if (cache_pinned_slots_cfg >= 0) {
-        pinned = cache_pinned_slots_cfg;
-    } else if (const char * v = getenv("GGML_EXPERT_CACHE_PINNED_SLOTS")) {
+    // seed_slots: API value >=0 wins; else env; else default 0 (no seeding).
+    // Clamped below to cache_slots in the lazy-init block (so seeded<=cache_slots).
+    int seeded = 0;
+    if (cache_seed_slots_cfg >= 0) {
+        seeded = cache_seed_slots_cfg;
+    } else if (const char * v = getenv("GGML_EXPERT_CACHE_SEED_SLOTS")) {
         int n = atoi(v);
-        if (n >= 0) pinned = n;
+        if (n >= 0) seeded = n;
     }
-    if (pinned < 0) pinned = 0;
-    if (pinned > CACHE_SLOTS_MAX) pinned = CACHE_SLOTS_MAX;
-    cache_pinned_slots = pinned;
+    if (seeded < 0) seeded = 0;
+    if (seeded > CACHE_SLOTS_MAX) seeded = CACHE_SLOTS_MAX;
+    cache_seed_slots = seeded;
 
     // seed file: API string wins; else env var
     const char * seed_path = cache_seed_file_cfg;
@@ -1226,10 +1230,10 @@ static void resolve_expert_cache_cfg() {
     if (seed_path && *seed_path && !cache_seeds_loaded) {
         cache_seeds_loaded = load_seed_file(seed_path);
     }
-    // If pinned_slots > 0 but no seeds loaded, warn and clamp back to 0.
-    if (cache_pinned_slots > 0 && !cache_seeds_loaded) {
-        fprintf(stderr, "expert cache: pinned_slots=%d requested but no seed file loaded; disabling pinning\n", cache_pinned_slots);
-        cache_pinned_slots = 0;
+    // If seed_slots > 0 but no seed file loaded, warn and clamp back to 0.
+    if (cache_seed_slots > 0 && !cache_seeds_loaded) {
+        fprintf(stderr, "expert cache: seed_slots=%d requested but no seed file loaded; disabling seed-based placement\n", cache_seed_slots);
+        cache_seed_slots = 0;
     }
 
     expert_cache_cfg_resolved = true;
@@ -1846,16 +1850,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             size_t total_size = (size_t)n_layers * expert_cache_layer_stride;
                             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(split_backend);
                             expert_cache_buffer = ggml_backend_buft_alloc_buffer(buft, total_size);
-                            // Clamp pinned_slots to cache_slots; slots beyond cache_slots
+                            // Clamp seed_slots to cache_slots; slots beyond cache_slots
                             // can't exist in the cache buffer.
-                            if (cache_pinned_slots > cache_slots) cache_pinned_slots = cache_slots;
+                            if (cache_seed_slots > cache_slots) cache_seed_slots = cache_slots;
                             if (expert_cache_buffer) {
                                 expert_cache_base = ggml_backend_buffer_get_base(expert_cache_buffer);
                                 memset(expert_cache_ids, -1, sizeof(expert_cache_ids));
                                 memset(expert_miss_count, 0, sizeof(expert_miss_count));
                                 expert_cache_inited = true;
-                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer [%d pinned], %d layers, gate/up/down = %.1f/%.1f/%.1f MB per slot, min_sightings=%d)\n",
-                                    (double)total_size / (1024*1024), cache_slots, cache_pinned_slots, n_layers,
+                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer [%d seeded], %d layers, gate/up/down = %.1f/%.1f/%.1f MB per slot, min_sightings=%d)\n",
+                                    (double)total_size / (1024*1024), cache_slots, cache_seed_slots, n_layers,
                                     (double)expert_cache_slot_sizes[0] / (1024*1024),
                                     (double)expert_cache_slot_sizes[1] / (1024*1024),
                                     (double)expert_cache_slot_sizes[2] / (1024*1024),
@@ -2028,58 +2032,57 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             // cache updates: input_cpy → GPU cache (for cold experts)
                             // safe because set_tensor_async is sync for non-pinned data — data is in input_cpy
                             //
-                            // Pinned path: if expert id is in the seed list for this layer, it
-                            // gets routed to its designated pinned slot (bypasses hysteresis and
-                            // eviction). Otherwise it follows the dynamic path with hysteresis
-                            // and round-robin eviction among slots [cache_pinned_slots .. cache_slots).
+                            // Seeded experts get preferred placement in their designated slot
+                            // (bootstrap: warms the cache toward the profile's hot set). But ALL
+                            // slots — including seeded ones — remain subject to normal dynamic
+                            // eviction, so stale seed entries rotate out under out-of-domain
+                            // workloads.
                             int next_evict = 0;
-                            int n_dynamic = cache_slots - cache_pinned_slots;  // size of the dynamic pool
                             for (int i = 0; i < n_cold; i++) {
                                 int id = cold_expert_list[i];
 
-                                // --- Pinned path ---
-                                if (cache_pinned_slots > 0 && id >= 0 && id < CACHE_MAX_EXPERTS) {
-                                    int pin_slot = seed_expert_rank[layer_idx][id];
-                                    if (pin_slot >= 0 && pin_slot < cache_pinned_slots) {
-                                        // Already populated for this type? Just reuse — it's a hit next time.
-                                        if (expert_cache_ids[layer_idx][type_idx][pin_slot] != id) {
-                                            size_t src_off = input_cpy_base_off + id * expert_size;
-                                            size_t cache_off = layer_idx * expert_cache_layer_stride + type_offset + pin_slot * slot_size;
-                                            size_t copy_size = std::min(slot_size, (size_t)(ggml_nbytes(input) - id * expert_size));
-                                            gpu_copy_slice(input_cpy->buffer, src_off, expert_cache_buffer, cache_off, copy_size);
-                                            expert_cache_ids[layer_idx][type_idx][pin_slot] = id;
-                                        }
-                                        continue;
-                                    }
-                                }
-
-                                // --- Dynamic path ---
-                                if (n_dynamic <= 0) continue;  // all slots pinned; nothing dynamic available
-
-                                // Hysteresis gate. Experts beyond CACHE_MAX_EXPERTS bypass tracking
-                                // (they're always promoted, matching min_sightings=1 behaviour).
+                                // Hysteresis (unchanged). Experts beyond CACHE_MAX_EXPERTS bypass
+                                // tracking and are always promoted.
                                 if (cache_min_sightings > 1 && id >= 0 && id < CACHE_MAX_EXPERTS) {
                                     uint8_t & seen = expert_miss_count[layer_idx][type_idx][id];
                                     if (seen < 255) seen++;
-                                    if (seen < cache_min_sightings) continue;  // skip promotion this round
+                                    if (seen < cache_min_sightings) continue;
                                 }
 
-                                // Round-robin eviction among dynamic slots only.
+                                // Preferred placement: if this expert is in the seed list for this
+                                // layer, route it to its designated slot — but only if that slot
+                                // is evictable (empty, or not holding a current-token hit).
                                 int evict_slot = -1;
-                                for (int s = 0; s < n_dynamic; s++) {
-                                    int candidate = cache_pinned_slots + (next_evict + s) % n_dynamic;
-                                    if (expert_cache_ids[layer_idx][type_idx][candidate] == -1) { evict_slot = candidate; break; }
-                                    bool is_hit = false;
-                                    for (int h = 0; h < n_hot; h++) {
-                                        if (expert_cache_ids[layer_idx][type_idx][candidate] == hot_expert_list[h]) { is_hit = true; break; }
+                                if (cache_seed_slots > 0 && id >= 0 && id < CACHE_MAX_EXPERTS) {
+                                    int pref = seed_expert_rank[layer_idx][id];
+                                    if (pref >= 0 && pref < cache_seed_slots) {
+                                        int occupant = expert_cache_ids[layer_idx][type_idx][pref];
+                                        bool occupant_is_hit = false;
+                                        if (occupant >= 0) {
+                                            for (int h = 0; h < n_hot; h++) {
+                                                if (occupant == hot_expert_list[h]) { occupant_is_hit = true; break; }
+                                            }
+                                        }
+                                        if (!occupant_is_hit) evict_slot = pref;
                                     }
-                                    if (!is_hit) { evict_slot = candidate; break; }
                                 }
-                                if (evict_slot < 0) evict_slot = cache_pinned_slots + next_evict % n_dynamic;
-                                next_evict = (evict_slot - cache_pinned_slots + 1) % n_dynamic;
 
-                                // On eviction, reset the miss counter for the evicted expert so it
-                                // needs min_sightings misses again before being re-cached.
+                                // Fallback: round-robin eviction across ALL slots (no pinning).
+                                if (evict_slot < 0) {
+                                    for (int s = 0; s < cache_slots; s++) {
+                                        int candidate = (next_evict + s) % cache_slots;
+                                        if (expert_cache_ids[layer_idx][type_idx][candidate] == -1) { evict_slot = candidate; break; }
+                                        bool is_hit = false;
+                                        for (int h = 0; h < n_hot; h++) {
+                                            if (expert_cache_ids[layer_idx][type_idx][candidate] == hot_expert_list[h]) { is_hit = true; break; }
+                                        }
+                                        if (!is_hit) { evict_slot = candidate; break; }
+                                    }
+                                    if (evict_slot < 0) evict_slot = next_evict % cache_slots;
+                                    next_evict = (evict_slot + 1) % cache_slots;
+                                }
+
+                                // On eviction, reset the miss counter for the evicted expert.
                                 int evicted_id = expert_cache_ids[layer_idx][type_idx][evict_slot];
                                 if (evicted_id >= 0 && evicted_id < CACHE_MAX_EXPERTS) {
                                     expert_miss_count[layer_idx][type_idx][evicted_id] = 0;
@@ -2091,7 +2094,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                                 gpu_copy_slice(input_cpy->buffer, src_off, expert_cache_buffer, cache_off, copy_size);
                                 expert_cache_ids[layer_idx][type_idx][evict_slot] = id;
 
-                                // Promoted — clear miss counter for this expert.
                                 if (id >= 0 && id < CACHE_MAX_EXPERTS) {
                                     expert_miss_count[layer_idx][type_idx][id] = 0;
                                 }

@@ -440,20 +440,22 @@ extern "C" {
     // that fire only once, cutting overhead when hit rates are low. Set to 1
     // to disable hysteresis (every cold miss goes straight to the cache).
     //
-    // pinned_slots reserves the first N of `slots` per (layer, type) for
-    // seeded hot experts (from seed_file_path). Pinned slots never get
-    // evicted; the remaining [pinned_slots .. slots) slots operate dynamically.
-    // seed_file_path points to a binary .moes file produced by the
-    // analyze_profile.py converter (or equivalent). If unset/NULL and
-    // pinned_slots > 0, pinning falls back to disabled with a warning. The
-    // env var GGML_EXPERT_CACHE_SEED_FILE is consulted as a fallback.
+    // seed_slots controls how many of the first N slots per (layer, type)
+    // receive preferred placement for seeded hot experts (from seed_file_path).
+    // All slots — seeded or not — remain subject to normal dynamic eviction;
+    // the seed only warms the cache on startup and biases first-miss placement
+    // so the profile's hot set lands in the same spot every run. If a seeded
+    // expert stops firing, its slot rotates out under normal eviction.
+    // seed_file_path points to a binary .moes file (produced by the
+    // analyze_moe_profile.py converter). Env var GGML_EXPERT_CACHE_SEED_FILE
+    // is consulted as a fallback.
     GGML_API void ggml_backend_expert_cache_configure(
         bool         enabled,
         int          slots,          // 0 = env/default (8)
         size_t       budget_mb,      // 0 = no cap
         int          layers,         // 0 = env/default (CACHE_MAX_LAYERS)
         int          min_sightings,  // 0 = env/default (2)
-        int          pinned_slots,   // -1 = env/default (0, no pinning)
+        int          seed_slots,     // -1 = env/default (0, no seed-based placement)
         const char * seed_file_path  // NULL = env/default (unset)
     );
 
