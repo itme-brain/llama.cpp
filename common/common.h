@@ -492,7 +492,7 @@ struct common_params {
     int32_t     expert_cache_mb             = 0;  // 0 = no cap; total cache buffer budget
     int32_t     expert_cache_layers         = 0;  // 0 = library default (CACHE_MAX_LAYERS = 96)
     int32_t     expert_cache_min_sightings  = 0;  // 0 = library default (2); 1 disables hysteresis
-    int32_t     expert_cache_pinned_slots   = -1; // -1 = unset/default (0 = no pinning)
+    int32_t     expert_cache_seed_slots     = -1; // -1 = unset/default (0 = no seed-based placement)
     std::string expert_cache_seed_file      = "";
 
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
