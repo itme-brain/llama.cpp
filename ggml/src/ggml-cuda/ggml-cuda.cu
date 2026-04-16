@@ -4563,6 +4563,7 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
 }
 
 
+
 // backend device
 
 struct ggml_backend_cuda_device_context {
@@ -4581,6 +4582,25 @@ static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
 static const char * ggml_backend_cuda_device_get_description(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ctx->description.c_str();
+}
+
+// Runtime setter for op_offload_min_batch_size across all registered CUDA/HIP
+// devices. Exposed via ggml_backend_reg_get_proc_address as
+// "ggml_backend_set_op_offload_min_batch" so callers in common/ don't need a
+// direct CUDA link dependency. Needed because the value is captured at static
+// init from GGML_OP_OFFLOAD_MIN_BATCH, which runs before argv is parsed — the
+// MoE expert cache feature needs to force this to 1 during decode regardless
+// of env.
+static void ggml_backend_cuda_set_op_offload_min_batch(int min_batch) {
+    ggml_backend_reg_t reg = ggml_backend_cuda_reg();
+    if (!reg) return;
+    size_t n = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, i);
+        if (!dev || !dev->context) continue;
+        ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+        ctx->op_offload_min_batch_size = min_batch;
+    }
 }
 
 #if defined(__linux__)
@@ -5299,6 +5319,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_set_op_offload_min_batch") == 0) {
+        return (void *)ggml_backend_cuda_set_op_offload_min_batch;
     }
     return nullptr;
 }

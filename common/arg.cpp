@@ -3,6 +3,7 @@
 #include "chat.h"
 #include "common.h"
 #include "download.h"
+#include "ggml-backend.h"
 #include "hf-cache.h"
 #include "json-schema-to-grammar.h"
 #include "log.h"
@@ -908,6 +909,34 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
     } catch (std::exception & ex) {
         fprintf(stderr, "%s\n", ex.what());
         exit(1); // for other exceptions, we exit with status code 1
+    }
+
+    // Propagate MoE expert cache settings to the ggml backend (moe-profile fork).
+    // Only invoked when the user explicitly passed --expert-cache; otherwise the
+    // GGML_EXPERT_CACHE* env vars remain authoritative (backward compatibility).
+    if (params.expert_cache) {
+        // The cache requires that MUL_MAT_ID be routed to the GPU path during
+        // decode. The scheduler's threshold (op_offload_min_batch_size) is
+        // captured from GGML_OP_OFFLOAD_MIN_BATCH at static init — too early
+        // for setenv() here to be effective. Instead, look up a runtime setter
+        // via the backend registry (currently implemented by the CUDA/HIP
+        // backend) and call it to force the threshold to 1.
+        typedef void (*set_min_batch_fn)(int);
+        size_t n_regs = ggml_backend_reg_count();
+        fprintf(stderr, "[DEBUG] expert_cache: %zu backends registered\n", n_regs);
+        for (size_t i = 0; i < n_regs; ++i) {
+            ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+            auto fn = (set_min_batch_fn) ggml_backend_reg_get_proc_address(
+                reg, "ggml_backend_set_op_offload_min_batch");
+            fprintf(stderr, "[DEBUG] expert_cache: reg %zu fn=%p\n", i, (void*)fn);
+            if (fn) fn(1);
+        }
+
+        ggml_backend_expert_cache_configure(
+            true,
+            params.expert_cache_slots,
+            (size_t)params.expert_cache_mb,
+            params.expert_cache_layers);
     }
 
     return true;
@@ -2331,6 +2360,47 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_N_CPU_MOE_DRAFT"));
+    add_opt(common_arg(
+        {"--expert-cache"},
+        "enable dynamic MoE expert cache on GPU (moe-profile fork). Only useful with --cpu-moe. "
+        "Caches recently-used expert slices to avoid repeated PCIe transfers on consecutive tokens.",
+        [](common_params & params) {
+            params.expert_cache = true;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE"));
+    add_opt(common_arg(
+        {"--expert-cache-slots"}, "N",
+        "number of expert slots cached per (layer, type) when --expert-cache is set "
+        "(default: 8, max 64). Higher values increase hit rate and VRAM use.",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("--expert-cache-slots must be in [1, 64]");
+            }
+            params.expert_cache_slots = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE_SLOTS"));
+    add_opt(common_arg(
+        {"--expert-cache-mb"}, "N",
+        "total VRAM budget in MB for the expert cache (default: unlimited). "
+        "If set, the effective slot count is shrunk to fit the budget.",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--expert-cache-mb must be >= 0");
+            }
+            params.expert_cache_mb = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE_MB"));
+    add_opt(common_arg(
+        {"--expert-cache-layers"}, "N",
+        "number of layers to allocate cache slots for (default: 96, which covers "
+        "all currently-supported MoE architectures). Decrease to reclaim VRAM.",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 96) {
+                throw std::invalid_argument("--expert-cache-layers must be in [1, 96]");
+            }
+            params.expert_cache_layers = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE_LAYERS"));
     GGML_ASSERT(params.n_gpu_layers < 0); // string_format would need to be extended for a default >= 0
     add_opt(common_arg(
         {"-ngl", "--gpu-layers", "--n-gpu-layers"}, "N",

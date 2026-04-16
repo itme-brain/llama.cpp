@@ -485,6 +485,13 @@ struct common_params {
     std::vector<llama_model_kv_override> kv_overrides;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 
+    // MoE expert cache (moe-profile fork) — propagated to ggml via
+    // ggml_backend_expert_cache_configure() at the end of common_params_parse.
+    bool    expert_cache         = false;
+    int32_t expert_cache_slots   = 0;  // 0 = library default (8), max CACHE_SLOTS_MAX (64)
+    int32_t expert_cache_mb      = 0;  // 0 = no cap; total cache buffer budget
+    int32_t expert_cache_layers  = 0;  // 0 = library default (CACHE_MAX_LAYERS = 96)
+
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 

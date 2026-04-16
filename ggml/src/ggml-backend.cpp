@@ -1011,38 +1011,94 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
-// GGML_EXPERT_CACHE=1: enable dedicated GPU buffer for dynamic MoE expert caching (~1 GB)
-// Keeps recently-used expert slices on GPU so consecutive tokens avoid PCIe transfers.
-static bool expert_cache_enabled = []() {
-    const char * v = getenv("GGML_EXPERT_CACHE");
-    return v && atoi(v) == 1;
-}();
+// MoE expert cache: dedicated GPU buffer keeping recently-used expert slices on GPU
+// so consecutive tokens avoid redundant PCIe transfers. Configured via either
+// ggml_backend_expert_cache_configure() (called by the CLI/server frontends in
+// common_params_parse) or via env vars (GGML_EXPERT_CACHE, GGML_EXPERT_CACHE_SLOTS,
+// GGML_EXPERT_CACHE_MB, GGML_EXPERT_CACHE_LAYERS). The API wins if both are set.
+static constexpr int CACHE_SLOTS_MAX = 64;
+static constexpr int CACHE_MAX_LAYERS = 96;   // covers Qwen3.5 (60), DeepSeek-V3 (61), headroom for larger MoEs
+
+// Sentinel -1/(size_t)-1 means "not explicitly configured via API; fall back to env".
+// The sentinels are read and resolved once, lazily, on the first cache op — after
+// common_params_parse has had a chance to call ggml_backend_expert_cache_configure().
+static int    expert_cache_enabled_cfg   = -1;
+static int    cache_slots_cfg            = -1;
+static int    cache_layers_cfg           = -1;
+static size_t cache_budget_mb_cfg        = (size_t)-1;
+static bool   expert_cache_cfg_resolved  = false;
+
+// Resolved runtime values (populated by resolve_expert_cache_cfg at first cache op).
+static bool   expert_cache_enabled      = false;
+static int    cache_slots               = 8;
+static int    cache_layers_requested    = CACHE_MAX_LAYERS;
+static size_t cache_budget_mb           = 0;
 
 // dedicated GPU buffer for cached expert slices
 static ggml_backend_buffer_t expert_cache_buffer = nullptr;
 static void * expert_cache_base = nullptr;
 static size_t expert_cache_slot_sizes[3] = {}; // [0]=gate, [1]=up, [2]=down (each padded)
 static size_t expert_cache_layer_stride = 0;
+static int    expert_cache_ids[CACHE_MAX_LAYERS][3][CACHE_SLOTS_MAX]; // [layer][type][slot] = expert_id, -1 = empty
+static bool   expert_cache_inited       = false;
 
-// per-layer, per-tensor-type cache metadata: which expert ID is in each slot.
-// CACHE_SLOTS_MAX is a compile-time ceiling used for array sizing; the runtime
-// value `cache_slots` may be smaller (set via GGML_EXPERT_CACHE_SLOTS, and
-// further clamped by GGML_EXPERT_CACHE_MB budget once slot sizes are known).
-static constexpr int CACHE_SLOTS_MAX = 64;
-static constexpr int CACHE_MAX_LAYERS = 96;   // covers Qwen3.5 (60), DeepSeek-V3 (61), headroom for larger MoEs
-static int cache_slots = []() {
-    const char * v = getenv("GGML_EXPERT_CACHE_SLOTS");
-    int n = v ? atoi(v) : 8;
-    if (n < 1) n = 1;
-    if (n > CACHE_SLOTS_MAX) n = CACHE_SLOTS_MAX;
-    return n;
-}();
-static size_t cache_budget_mb = []() {
-    const char * v = getenv("GGML_EXPERT_CACHE_MB");
-    return v ? (size_t)atoll(v) : (size_t)0;  // 0 = no cap
-}();
-static int expert_cache_ids[CACHE_MAX_LAYERS][3][CACHE_SLOTS_MAX]; // [layer][type][slot] = expert_id, -1 = empty; type: 0=gate, 1=up, 2=down
-static bool expert_cache_inited = false;
+// Public configuration API. Call once during frontend setup (after arg parsing,
+// before first inference). Values of 0 for numeric fields mean "fall back to env
+// var or library default". enabled=false explicitly disables the cache regardless
+// of any env var.
+extern "C" void ggml_backend_expert_cache_configure(bool enabled, int slots, size_t budget_mb, int layers) {
+    expert_cache_enabled_cfg  = enabled ? 1 : 0;
+    cache_slots_cfg           = slots;
+    cache_budget_mb_cfg       = budget_mb;
+    cache_layers_cfg          = layers;
+    expert_cache_cfg_resolved = false;
+}
+
+static void resolve_expert_cache_cfg() {
+    if (expert_cache_cfg_resolved) return;
+
+    // enabled: API wins; else env
+    if (expert_cache_enabled_cfg >= 0) {
+        expert_cache_enabled = (expert_cache_enabled_cfg == 1);
+    } else {
+        const char * v = getenv("GGML_EXPERT_CACHE");
+        expert_cache_enabled = v && atoi(v) == 1;
+    }
+
+    // slots: API value >0 wins; else env; else default 8
+    int slots = 8;
+    if (cache_slots_cfg > 0) {
+        slots = cache_slots_cfg;
+    } else if (const char * v = getenv("GGML_EXPERT_CACHE_SLOTS")) {
+        slots = atoi(v);
+    }
+    if (slots < 1) slots = 1;
+    if (slots > CACHE_SLOTS_MAX) slots = CACHE_SLOTS_MAX;
+    cache_slots = slots;
+
+    // budget_mb: 0 is a valid value (no cap), so sentinel is (size_t)-1
+    if (cache_budget_mb_cfg != (size_t)-1) {
+        cache_budget_mb = cache_budget_mb_cfg;
+    } else if (const char * v = getenv("GGML_EXPERT_CACHE_MB")) {
+        cache_budget_mb = (size_t)atoll(v);
+    } else {
+        cache_budget_mb = 0;
+    }
+
+    // layers: API value >0 wins; else env; else CACHE_MAX_LAYERS
+    int layers = CACHE_MAX_LAYERS;
+    if (cache_layers_cfg > 0) {
+        layers = cache_layers_cfg;
+    } else if (const char * v = getenv("GGML_EXPERT_CACHE_LAYERS")) {
+        int n = atoi(v);
+        if (n > 0) layers = n;
+    }
+    if (layers < 1) layers = 1;
+    if (layers > CACHE_MAX_LAYERS) layers = CACHE_MAX_LAYERS;
+    cache_layers_requested = layers;
+
+    expert_cache_cfg_resolved = true;
+}
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -1620,6 +1676,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
 
                     // lazy init: allocate GPU buffer for dynamic expert cache
+                    resolve_expert_cache_cfg();
                     if (expert_cache_enabled && !expert_cache_buffer) {
                         // classify tensor: 0=gate, 1=up, 2=down (down check first so
                         // ffn_down_exps doesn't alias into gate via the "up" check never firing)
@@ -1633,16 +1690,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         }
                         // wait until we've seen all three tensor types before allocating
                         if (expert_cache_slot_sizes[0] > 0 && expert_cache_slot_sizes[1] > 0 && expert_cache_slot_sizes[2] > 0) {
-                            // Determine n_layers: env override, else over-allocate to CACHE_MAX_LAYERS.
-                            // Upstream parsed the layer count from the first tensor's name (usually blk.0),
-                            // clamping n_layers to 30 and causing OOB writes on any model with >30 layers.
-                            // Over-allocating to CACHE_MAX_LAYERS wastes some VRAM on smaller models;
-                            // GGML_EXPERT_CACHE_MB shrinks slots to compensate when budget is tight.
-                            int n_layers = CACHE_MAX_LAYERS;
-                            if (const char * v = getenv("GGML_EXPERT_CACHE_LAYERS")) {
-                                int n = atoi(v);
-                                if (n > 0 && n <= CACHE_MAX_LAYERS) n_layers = n;
-                            }
+                            // Layer count comes from the resolved config (CLI flag, env var,
+                            // or CACHE_MAX_LAYERS default). Upstream's original heuristic
+                            // parsed it from the first tensor's blk.N (usually blk.0) and
+                            // clamped to 30, which caused OOB writes on any model with >30 layers.
+                            // Over-allocating wastes some VRAM on smaller models;
+                            // --expert-cache-mb shrinks slots to compensate if budget is tight.
+                            int n_layers = cache_layers_requested;
 
                             // Clamp cache_slots downward if GGML_EXPERT_CACHE_MB budget is set.
                             size_t per_slot_per_layer = expert_cache_slot_sizes[0] + expert_cache_slot_sizes[1] + expert_cache_slot_sizes[2];
