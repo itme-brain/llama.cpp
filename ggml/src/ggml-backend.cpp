@@ -1021,7 +1021,7 @@ static bool expert_cache_enabled = []() {
 // dedicated GPU buffer for cached expert slices
 static ggml_backend_buffer_t expert_cache_buffer = nullptr;
 static void * expert_cache_base = nullptr;
-static size_t expert_cache_slot_sizes[2] = {}; // [0]=gate_up padded, [1]=down padded
+static size_t expert_cache_slot_sizes[3] = {}; // [0]=gate, [1]=up, [2]=down (each padded)
 static size_t expert_cache_layer_stride = 0;
 
 // per-layer, per-tensor-type cache metadata: which expert ID is in each slot.
@@ -1041,7 +1041,7 @@ static size_t cache_budget_mb = []() {
     const char * v = getenv("GGML_EXPERT_CACHE_MB");
     return v ? (size_t)atoll(v) : (size_t)0;  // 0 = no cap
 }();
-static int expert_cache_ids[CACHE_MAX_LAYERS][2][CACHE_SLOTS_MAX]; // [layer][type][slot] = expert_id, -1 = empty
+static int expert_cache_ids[CACHE_MAX_LAYERS][3][CACHE_SLOTS_MAX]; // [layer][type][slot] = expert_id, -1 = empty; type: 0=gate, 1=up, 2=down
 static bool expert_cache_inited = false;
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
@@ -1621,41 +1621,51 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                     // lazy init: allocate GPU buffer for dynamic expert cache
                     if (expert_cache_enabled && !expert_cache_buffer) {
-                        bool is_down = (strstr(input->name, "down") != nullptr);
-                        int type_idx = is_down ? 1 : 0;
+                        // classify tensor: 0=gate, 1=up, 2=down (down check first so
+                        // ffn_down_exps doesn't alias into gate via the "up" check never firing)
+                        int type_idx;
+                        if      (strstr(input->name, "down")) type_idx = 2;
+                        else if (strstr(input->name, "up"))   type_idx = 1;
+                        else                                  type_idx = 0;  // gate
                         size_t padded = expert_size + std::min<size_t>(expert_size, 512);
                         if (expert_cache_slot_sizes[type_idx] == 0) {
                             expert_cache_slot_sizes[type_idx] = padded;
                         }
-                        if (expert_cache_slot_sizes[0] > 0 && expert_cache_slot_sizes[1] > 0) {
-                            int n_layers = std::min((int)n_expert, CACHE_MAX_LAYERS); // n_expert is available, use actual layer count
-                            // parse actual layer count from tensor name
-                            int max_layer = 0;
-                            sscanf(input->name, "blk.%d.", &max_layer);
-                            n_layers = std::max(max_layer + 1, 30); // at least 30
-                            n_layers = std::min(n_layers, CACHE_MAX_LAYERS);
-
-                            // Clamp cache_slots downward if GGML_EXPERT_CACHE_MB budget is set.
-                            if (cache_budget_mb > 0) {
-                                size_t per_slot_per_layer = expert_cache_slot_sizes[0] + expert_cache_slot_sizes[1];
-                                if (per_slot_per_layer > 0) {
-                                    size_t budget_bytes = cache_budget_mb * 1024ull * 1024ull;
-                                    int budget_slots = (int)(budget_bytes / ((size_t)n_layers * per_slot_per_layer));
-                                    if (budget_slots < 1) budget_slots = 1;
-                                    if (budget_slots < cache_slots) cache_slots = budget_slots;
-                                }
+                        // wait until we've seen all three tensor types before allocating
+                        if (expert_cache_slot_sizes[0] > 0 && expert_cache_slot_sizes[1] > 0 && expert_cache_slot_sizes[2] > 0) {
+                            // Determine n_layers: env override, else over-allocate to CACHE_MAX_LAYERS.
+                            // Upstream parsed the layer count from the first tensor's name (usually blk.0),
+                            // clamping n_layers to 30 and causing OOB writes on any model with >30 layers.
+                            // Over-allocating to CACHE_MAX_LAYERS wastes some VRAM on smaller models;
+                            // GGML_EXPERT_CACHE_MB shrinks slots to compensate when budget is tight.
+                            int n_layers = CACHE_MAX_LAYERS;
+                            if (const char * v = getenv("GGML_EXPERT_CACHE_LAYERS")) {
+                                int n = atoi(v);
+                                if (n > 0 && n <= CACHE_MAX_LAYERS) n_layers = n;
                             }
 
-                            expert_cache_layer_stride = (size_t)cache_slots * expert_cache_slot_sizes[0] + (size_t)cache_slots * expert_cache_slot_sizes[1];
-                            size_t total_size = n_layers * expert_cache_layer_stride;
+                            // Clamp cache_slots downward if GGML_EXPERT_CACHE_MB budget is set.
+                            size_t per_slot_per_layer = expert_cache_slot_sizes[0] + expert_cache_slot_sizes[1] + expert_cache_slot_sizes[2];
+                            if (cache_budget_mb > 0 && per_slot_per_layer > 0) {
+                                size_t budget_bytes = cache_budget_mb * 1024ull * 1024ull;
+                                int budget_slots = (int)(budget_bytes / ((size_t)n_layers * per_slot_per_layer));
+                                if (budget_slots < 1) budget_slots = 1;
+                                if (budget_slots < cache_slots) cache_slots = budget_slots;
+                            }
+
+                            expert_cache_layer_stride = (size_t)cache_slots * per_slot_per_layer;
+                            size_t total_size = (size_t)n_layers * expert_cache_layer_stride;
                             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(split_backend);
                             expert_cache_buffer = ggml_backend_buft_alloc_buffer(buft, total_size);
                             if (expert_cache_buffer) {
                                 expert_cache_base = ggml_backend_buffer_get_base(expert_cache_buffer);
                                 memset(expert_cache_ids, -1, sizeof(expert_cache_ids));
                                 expert_cache_inited = true;
-                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer, %d layers)\n",
-                                    (double)total_size / (1024*1024), cache_slots, n_layers);
+                                fprintf(stderr, "expert cache: allocated %.1f MB dynamic GPU buffer (%d slots/layer, %d layers, gate/up/down = %.1f/%.1f/%.1f MB per slot)\n",
+                                    (double)total_size / (1024*1024), cache_slots, n_layers,
+                                    (double)expert_cache_slot_sizes[0] / (1024*1024),
+                                    (double)expert_cache_slot_sizes[1] / (1024*1024),
+                                    (double)expert_cache_slot_sizes[2] / (1024*1024));
                             }
                         }
                     }
@@ -1745,10 +1755,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         static int64_t diag_token = 0;
                         int layer_idx = -1;
                         sscanf(input->name, "blk.%d.", &layer_idx);
-                        bool is_down = (strstr(input->name, "down") != nullptr);
-                        int type_idx = is_down ? 1 : 0;
+                        // classify tensor: 0=gate, 1=up, 2=down (same logic as init block)
+                        int type_idx;
+                        if      (strstr(input->name, "down")) type_idx = 2;
+                        else if (strstr(input->name, "up"))   type_idx = 1;
+                        else                                  type_idx = 0;  // gate
                         size_t slot_size = expert_cache_slot_sizes[type_idx];
-                        size_t type_offset = is_down ? (size_t)cache_slots * expert_cache_slot_sizes[0] : 0;
+                        size_t type_offset = 0;
+                        for (int t = 0; t < type_idx; t++) {
+                            type_offset += (size_t)cache_slots * expert_cache_slot_sizes[t];
+                        }
 
                         if (layer_idx < 0 || layer_idx >= CACHE_MAX_LAYERS) {
                             copy_bitset_experts(used_ids.data());
@@ -1841,7 +1857,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             }
                         }
 
-                        if (!is_down && layer_idx == 0) {
+                        if (type_idx == 0 && layer_idx == 0) {  // gate of layer 0: once per token
                             diag_token++;
                             if (diag_token % 100 == 0 && diag_token <= 500) {
                                 fprintf(stderr, "expert cache: token %lld: %lld hit, %lld miss, rate %.1f%%\n",
