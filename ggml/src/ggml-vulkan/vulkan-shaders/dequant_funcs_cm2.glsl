@@ -697,7 +697,6 @@ float16_t dequantFuncMXFP4(const in decodeBufMXFP4 bl, const in uint blockCoords
 }
 #endif
 
-<<<<<<< HEAD
 #if defined(DATA_A_NVFP4)
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufNVFP4 {
    block_nvfp4 block;
@@ -716,10 +715,6 @@ float16_t dequantFuncNVFP4(const in decodeBufNVFP4 bl, const in uint blockCoords
 }
 #endif
 
-#if defined(DATA_A_Q1_0)
-#define dequantFuncA dequantFuncQ1_0
-#elif defined(DATA_A_Q4_0)
-=======
 #if defined(DATA_A_TURBO3_0)
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO3_0 {
    block_turbo3_0 block;
@@ -747,8 +742,9 @@ float16_t dequantFuncTURBO3_0(const in decodeBufTURBO3_0 bl, const in uint block
 }
 #endif
 
-#if defined(DATA_A_Q4_0)
->>>>>>> c2a70f383 (feat: Vulkan compute shader support for turbo3 KV cache)
+#if defined(DATA_A_Q1_0)
+#define dequantFuncA dequantFuncQ1_0
+#elif defined(DATA_A_Q4_0)
 #define dequantFuncA dequantFuncQ4_0
 #elif defined(DATA_A_Q4_1)
 #define dequantFuncA dequantFuncQ4_1
@@ -792,13 +788,10 @@ float16_t dequantFuncTURBO3_0(const in decodeBufTURBO3_0 bl, const in uint block
 #define dequantFuncA dequantFuncIQ4_NL
 #elif defined(DATA_A_MXFP4)
 #define dequantFuncA dequantFuncMXFP4
-<<<<<<< HEAD
 #elif defined(DATA_A_NVFP4)
 #define dequantFuncA dequantFuncNVFP4
-=======
 #elif defined(DATA_A_TURBO3_0)
 #define dequantFuncA dequantFuncTURBO3_0
->>>>>>> c2a70f383 (feat: Vulkan compute shader support for turbo3 KV cache)
 #elif defined(DATA_A_F32)
 #define dequantFuncA dequantFuncF32
 #endif
